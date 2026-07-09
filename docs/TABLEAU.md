@@ -1,74 +1,114 @@
 # Building the Attrition Dashboard in Tableau
 
-The Streamlit app (`streamlit run app/streamlit_app.py`) is the primary interactive dashboard. For reviewers who prefer Tableau, this repo ships a clean, Tableau-ready CSV at `tableau/attrition_scored.csv` and the recipe below for the six views that make up an executive-grade attrition dashboard.
+The Streamlit app (`streamlit run app/streamlit_app.py`) is the primary interactive dashboard. For reviewers who prefer Tableau, this repo ships a clean, Tableau-ready CSV at `tableau/attrition_scored.csv` and the recipe below.
 
 ## Generate the CSV
 
 ```bash
-python -m src.export_tableau
+python -m src.train           # trains + calibrates, selects on Brier score
+python -m src.export_tableau  # writes out-of-fold scores + intervention economics
+pytest tests/test_calibration.py   # the gate: refuses to bless a lying CSV
 ```
 
-This writes `tableau/attrition_scored.csv` with one row per employee and the following columns:
+Run the gate before you build anything. It is there because a chart cannot tell you it is lying.
+
+## What the columns mean
 
 | Column | Type | Purpose |
 |---|---|---|
-| `predicted_attrition_probability` | Number (decimal) | Measure for heatmaps and averages |
-| `predicted_attrition_band` | Dimension (Low/Medium/High) | Fast filter and color |
-| `actual_attrition` | Number (0/1) | For observed-vs-predicted comparison |
-| `tenure_bucket` | Dimension | Pre-bucketed for easier viz |
-| `comp_bucket` | Dimension | Income quintile |
-| All 30 original features | Various | Level, role, department, OverTime, etc. |
+| `predicted_attrition_probability` | Number (decimal) | **Calibrated** and **out-of-fold**. A value of 0.30 means 30 of 100 such employees actually left. |
+| `risk_decile` | Dimension (1–10) | 10 = riskiest tenth. Use this to talk about relative risk without leaning on the absolute number. |
+| `actual_attrition` | Number (0/1) | Ground truth, for observed-vs-predicted comparison |
+| `annual_salary` | Number | `MonthlyIncome × 12` |
+| `replacement_cost` | Number | What losing this person costs. 0.75× salary; 1.5× for leadership roles. |
+| `breakeven_probability` | Number | The risk level above which intervening pays for itself, **for this employee**. |
+| `risk_vs_breakeven` | Number | `probability ÷ breakeven`. At or above 1.0 = act. |
+| `intervention_ev` | Number | Expected dollars saved (negative = intervening destroys value) |
+| `action_band` | Dimension | Monitor / Watch / Act |
+| `tenure_bucket`, `comp_bucket` | Dimension | Pre-bucketed for easier viz |
+| All original features | Various | Level, role, department, OverTime, etc. |
 
-## Six dashboard views to build
+### Two things this CSV will not let you do
 
-### 1. KPI strip (top of dashboard)
-Four headline tiles:
+**It will not let you plot a mean predicted probability against the observed attrition rate and have them disagree.** They now match (1.00×). An earlier version of this export shipped probabilities averaging 0.356 against an observed base rate of 0.161. Those two tiles side by side in a KPI strip would have ended a readout.
 
-| Tile | Measure | Config |
+**It will not let you claim accuracy the model does not have.** Every score is out-of-fold: each employee was scored by a model trained on folds that excluded them. The previous export scored 80% of its rows in-sample, inflating apparent ROC-AUC from 0.802 to 0.861.
+
+## Why the business logic lives in Python, not in Tableau
+
+`breakeven_probability`, `intervention_ev`, and `action_band` are computed in `src/economics.py` and arrive as columns. They are *not* Tableau calculated fields, and that is deliberate.
+
+Logic in the BI layer cannot be unit-tested, cannot be code-reviewed, and silently forks the moment someone duplicates the workbook. Logic in `src/economics.py` has tests asserting that all three bands are reachable, and that a cheap-to-replace employee and an expensive one at identical risk land in different bands. Keep Tableau thin. Push computation upstream to where it can be verified.
+
+The corollary: when a VP asks "why is this person flagged?", the answer is a function you can open, not a formula buried in a workbook.
+
+## Calculated fields to create in Tableau
+
+Only these. Everything else is already a column.
+
+| Name | Formula | Notes |
 |---|---|---|
-| Workforce size | `COUNT(Employee Number)` | Just show count |
-| % at high risk | `SUM(IIF([predicted_attrition_band] = "High", 1, 0)) / COUNT([Employee Number])` | Format as % |
-| Observed attrition rate | `AVG([actual_attrition])` | Format as % |
-| Model avg probability | `AVG([predicted_attrition_probability])` | Format as % |
+| `Observed Attrition Rate` | `AVG([Actual Attrition])` | Format as % |
+| `Mean Predicted Probability` | `AVG([Predicted Attrition Probability])` | Format as % |
+| `Model Calibration` | `AVG([Predicted Attrition Probability]) / AVG([Actual Attrition])` | Should read 1.00. If it drifts, stop. |
+| `Act List Size` | `SUM(IF [Action Band] = "Act" THEN 1 ELSE 0 END)` | |
+| `Net Value of Acting` | `SUM(IF [Action Band] = "Act" THEN [Intervention Ev] ELSE 0 END)` | Format as currency |
+| `Leavers Captured` | `SUM(IF [Action Band] = "Act" THEN [Actual Attrition] ELSE 0 END) / SUM([Actual Attrition])` | Format as % |
 
-### 2. Attrition rate by job role (bar chart)
-- **Rows:** `JobRole` sorted descending
-- **Columns:** `AVG(predicted_attrition_probability)`
-- **Color:** `predicted_attrition_band`
-- Reference line at the overall average.
+## Six views to build
 
-### 3. Risk band distribution by department (stacked bar)
-- **Rows:** `Department`
-- **Columns:** `COUNT(Employee Number)` with % of total computation
-- **Color:** `predicted_attrition_band` (Low=green, Medium=amber, High=red)
+### 1. KPI strip (top)
 
-### 4. OverTime × JobSatisfaction heatmap
-- **Rows:** `OverTime`
-- **Columns:** `JobSatisfaction` (1–4)
-- **Color:** `AVG(predicted_attrition_probability)`
-- This single view usually tells the whole story: the darkest cell is OverTime=Yes × JobSatisfaction=1.
+| Tile | Field | Why |
+|---|---|---|
+| Workforce size | `COUNT(Employee Number)` | context |
+| Observed attrition rate | `Observed Attrition Rate` | the truth |
+| Model calibration | `Model Calibration` | reads 1.00×; proves the numbers are honest |
+| On the Act list | `Act List Size` | the workload you are proposing |
+| Net value of acting | `Net Value of Acting` | the business case, in dollars |
 
-### 5. Tenure × Comp bucket scatter
-- **Columns:** `YearsAtCompany`
-- **Rows:** `MonthlyIncome`
-- **Size:** `COUNT(Employee Number)`
-- **Color:** `AVG(predicted_attrition_probability)`
-- Makes the first-3-year × low-comp quadrant visually obvious.
+Do **not** put `Mean Predicted Probability` on the strip as a standalone tile. It invites a comparison against the observed rate that means nothing to a non-technical viewer. It belongs inside the calibration view, next to the thing it is supposed to match.
 
-### 6. Top 20 flagged employees (table)
-- **Rows:** `EmployeeNumber` (sorted by probability descending, Top N filter = 20)
-- **Columns:** Employee details (JobRole, Department, OverTime, YearsAtCompany, MonthlyIncome)
-- **Color:** `predicted_attrition_probability`
+### 2. Calibration curve — the honesty view
+- **Columns:** `risk_decile`
+- **Rows:** `Mean Predicted Probability` and `Observed Attrition Rate` (dual axis, synchronized)
 
-## Filters to add to the dashboard
+Two lines that track each other. Put this on the dashboard, not in an appendix. It is the view that earns the right to show the other five.
 
-- `Department` (multi-select)
-- `JobRole` (multi-select)
-- `predicted_attrition_band` (radio)
-- `tenure_bucket` (multi-select)
+### 3. Risk versus value — the view that justifies the bands
+- **Columns:** `AVG(Predicted Attrition Probability)`
+- **Rows:** `AVG(Annual Salary)`
+- **Color:** `action_band` (Monitor grey, Watch amber, Act red)
+- **Detail:** `EmployeeNumber`
 
-## Notes
+The Act region is a curve, not a horizontal line. That is the whole argument: a $120k director is worth acting on at 16% risk; a $40k technician is not worth acting on until 45%. A flat 0.30/0.60 cut cannot express that, which is why the old bands were wrong.
 
-- **Model-predicted probability is a measure, not a fact.** Any view should clearly label the column as predicted.
-- **Avoid plotting predictions against individuals by name** in shared dashboards — aggregate to role or department level unless the viewer has authorization to see individual scores.
-- **Power BI and Looker work identically** — the same CSV and the same views.
+### 4. Attrition by job role
+- **Rows:** `JobRole`, sorted descending
+- **Columns:** `Observed Attrition Rate` and `Mean Predicted Probability` side by side
+- Reference line at the overall observed rate.
+
+Showing both is the point: where they diverge, either the model is finding something the raw rate hides, or it is wrong. Both are worth a conversation.
+
+### 5. OverTime × JobSatisfaction heatmap
+- **Rows:** `OverTime` · **Columns:** `JobSatisfaction` (1–4) · **Color:** `Observed Attrition Rate`
+
+The darkest cell is OverTime = Yes × JobSatisfaction = 1. This single view usually tells the whole story.
+
+### 6. Where the Act list lives — aggregated, never named
+- **Rows:** `Department` / `JobRole`
+- **Columns:** `Act List Size`, `Net Value of Acting`, `AVG(Risk Vs Breakeven)`
+- Filter: `action_band` = Act
+
+## Filters
+
+`Department` (multi-select) · `JobRole` (multi-select) · `action_band` (radio) · `tenure_bucket` (multi-select) · `risk_decile` (range)
+
+## Notes on responsible use
+
+- **Predicted probability is a calibrated estimate, not a fact about a person.** Label it as predicted everywhere it appears.
+- **Do not plot predictions against named individuals** in a shared dashboard. View 6 aggregates to department and role for exactly this reason. Individual scores belong with the manager who has authorization and context, not on a wall monitor.
+- **The Act list is a budget decision, not a performance judgment.** An employee lands there because they are expensive to replace and at elevated risk. Nothing in the score says anything about how well they do their job.
+- **The cost model excludes 40.9% of leavers by design.** Employees in `Monitor` are cheap enough to replace that intervening loses money at current assumptions. That is a defensible position and an uncomfortable one. Be ready to defend it, or change `INTERVENTION_COST_USD` and `INTERVENTION_EFFECTIVENESS` in `src/economics.py` and rerun. The assumptions live in one place so they can be argued with.
+
+**Power BI and Looker work identically** — the same CSV, the same six views.
