@@ -61,7 +61,7 @@ Only these. Everything else is already a column.
 
 | Tile | Field | Why |
 |---|---|---|
-| Workforce size | `COUNT(Employee Number)` | context |
+| Workforce size | `COUNT([Actual Attrition])` | context. The export carries no employee identifier, by design — see below. |
 | Observed attrition rate | `Observed Attrition Rate` | the truth |
 | Model calibration | `Model Calibration` | reads 1.00×; proves the numbers are honest |
 | On the Act list | `Act List Size` | the workload you are proposing |
@@ -79,7 +79,9 @@ Two lines that track each other. Put this on the dashboard, not in an appendix. 
 - **Columns:** `AVG(Predicted Attrition Probability)`
 - **Rows:** `AVG(Annual Salary)`
 - **Color:** `action_band` (Monitor grey, Watch amber, Act red)
-- **Detail:** `EmployeeNumber`
+- **Detail:** `JobRole` and `comp_bucket`
+
+Detail is a role-and-band pairing rather than an employee, because `attrition_scored.csv` deliberately carries no identifier: `basic_clean` drops `EmployeeNumber` as a non-predictive column, and nothing puts it back. The effect is that this view cannot plot a named person's attrition score even by accident.
 
 The Act region is a curve, not a horizontal line. That is the whole argument: a $120k director is worth acting on at 16% risk; a $40k technician is not worth acting on until 45%. A flat 0.30/0.60 cut cannot express that, which is why the old bands were wrong.
 
