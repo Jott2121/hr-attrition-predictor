@@ -10,3 +10,7 @@ __pycache__/
 .coverage
 coverage.xml
 htmlcov/
+
+# Tableau practice workbooks: bind to absolute local paths, not portable
+tableau/*.twb
+tableau/*.twbx
